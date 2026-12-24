@@ -749,7 +749,7 @@ extern "C" void app_main(void) {
     bl_ch.speed_mode = LEDC_LOW_SPEED_MODE;
     bl_ch.channel = LEDC_CHANNEL_0;
     bl_ch.timer_sel = LEDC_TIMER_0;
-    bl_ch.duty = 220;
+    bl_ch.duty = 150;
     ESP_ERROR_CHECK(ledc_channel_config(&bl_ch));
 
     ledc_timer_config_t atcfg = tcfg;
