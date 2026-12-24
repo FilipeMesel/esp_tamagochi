@@ -6,6 +6,7 @@
 #include "board_config.hpp"
 #include "driver/spi_master.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_ili9341.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -16,6 +17,8 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lvgl.h"
+#include "pet_sprites.hpp"
 
 namespace {
 
@@ -44,300 +47,177 @@ constexpr gpio_num_t kLedB = BOARD_LED_B;   /**< Active in low level */
 
 constexpr gpio_num_t kAudioPin = BOARD_AUDIO_PIN;
 
-/**
- * @brief Converts RGB888 values to RGB565 format.
- * 
- * @param r Red component (0-255)
- * @param g Green component (0-255)
- * @param b Blue component (0-255)
- * @return constexpr uint16_t 
- */
-constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) noexcept {
-    return static_cast<uint16_t>(((r & 0xF8U) << 8) |
-                                  ((g & 0xFCU) << 3) |
-                                  (b >> 3));
+constexpr uint16_t rgb565Swapped(uint8_t r, uint8_t g, uint8_t b) noexcept {
+    const uint16_t c = static_cast<uint16_t>(((r & 0xF8U) << 8) |
+                                             ((g & 0xFCU) << 3) |
+                                             (b >> 3));
+#if LV_COLOR_16_SWAP
+    return static_cast<uint16_t>((c >> 8) | (c << 8));
+#else
+    return c;
+#endif
 }
 
-// ================= Tipos do Jogo =================
+// ================= Tipos do Jogo (preservados) =================
 
-/**
- * @brief Represents the possible actions the pet can take.
- * 
- */
 enum class Action : uint8_t {
     None = 0,
-    Feed,        /**< Feed the pet */
-    Play,        /**< Play with the pet */
-    ToggleSleep, /**< Toggle the pet's sleep state */
-    Clean,       /**< Clean the pet */
-    Reset        /**< Reset the game */
+    Feed,
+    Play,
+    ToggleSleep,
+    Clean,
+    Reset
 };
 
-/**
- * @brief Represents the mood of the pet.
- * 
- */
 enum class Mood : uint8_t {
-    Happy = 0,                  /**< The pet is happy */
-    Hungry,                     /**< The pet is hungry */
-    Tired,                      /**< The pet is tired */
-    Dirty,                      /**< The pet is dirty */
-    Sick,                       /**< The pet is sick */
-    Sleeping,                   /**< The pet is sleeping */
-    GameOver                    /**< The game is over */
+    Happy = 0,
+    Hungry,
+    Tired,
+    Dirty,
+    Sick,
+    Sleeping,
+    GameOver
 };
 
-/**
- * @brief Represents the state of the pet.
- * 
- */
 struct PetState {
-    uint8_t hunger = 80;            /**< Hunger level of the pet */
-    uint8_t happiness = 80;         /**< Happiness level of the pet */
-    uint8_t energy = 85;            /**< Energy level of the pet */
-    uint8_t hygiene = 85;           /**< Hygiene level of the pet */
-    uint8_t health = 100;           /**< Health level of the pet */
-    uint32_t age_sec = 0;           /**< Age of the pet in seconds */
-    bool sleeping = false;          /**< Indicates if the pet is sleeping */
-    bool alive = true;              /**< Indicates if the pet is alive */
+    uint8_t hunger = 80;
+    uint8_t happiness = 80;
+    uint8_t energy = 85;
+    uint8_t hygiene = 85;
+    uint8_t health = 100;
+    uint32_t age_sec = 0;
+    bool sleeping = false;
+    bool alive = true;
 };
 
-/**
- * @brief Represents the calibration data for the touch screen.
- * 
- */
 struct TouchCal {
-    int32_t x_min = 310;            /**< Minimum X value for touch calibration */
-    int32_t x_max = 3840;           /**< Maximum X value for touch calibration */
-    int32_t y_min = 260;            /**< Minimum Y value for touch calibration */
-    int32_t y_max = 3820;           /**< Maximum Y value for touch calibration */
-    bool swap_xy = true;            /**< Indicates if X and Y coordinates should be swapped */
-    bool inv_x = false;             /**< Indicates if X coordinates should be inverted */
-    bool inv_y = false;             /**< Indicates if Y coordinates should be inverted */
+    int32_t x_min = 310;
+    int32_t x_max = 3840;
+    int32_t y_min = 260;
+    int32_t y_max = 3820;
+    bool swap_xy = true;
+    bool inv_x = false;
+    bool inv_y = false;
 };
 
-/**
- * @brief Represents a rectangle in the coordinate system.
- * 
- */
 struct Rect {
-    uint16_t x0;                    /**< X coordinate of the top-left corner */
-    uint16_t y0;                    /**< Y coordinate of the top-left corner */
-    uint16_t x1;                    /**< X coordinate of the bottom-right corner */
-    uint16_t y1;                    /**< Y coordinate of the bottom-right corner */
+    uint16_t x0;
+    uint16_t y0;
+    uint16_t x1;
+    uint16_t y1;
 };
 
-/**
- * @brief Represents a button in the UI.
- * 
- */
-struct Button {
-    Rect bounds;                    /**< Bounds of the button */
-    Action action;                  /**< Action associated with the button */
-    const char* label;              /**< Label for the button */
-    uint16_t color;                 /**< Color of the button */
+struct ButtonDef {
+    Rect bounds;
+    Action action;
+    const char* label;
+    uint32_t hex_color;
 };
 
-/**
- * @brief Returns the name of the action as a string.
- * @param a The action for which to get the name.
- * @return The name of the action.
- */
 const char* actionName(Action a) noexcept {
     switch (a) {
-        case Action::Feed:        return "EAT";     /**< Returns the name of the Feed action */
-        case Action::Play:        return "PLAY";    /**< Returns the name of the Play action */
-        case Action::ToggleSleep: return "SLP";     /**< Returns the name of the ToggleSleep action */
-        case Action::Clean:       return "CLN";     /**< Returns the name of the Clean action */
-        case Action::Reset:       return "RESET";   /**< Returns the name of the Reset action */
-        default:                  return "NONE";    /**< Returns the name of the None action */
+        case Action::Feed:        return "EAT";
+        case Action::Play:        return "PLAY";
+        case Action::ToggleSleep: return "SLP";
+        case Action::Clean:       return "CLN";
+        case Action::Reset:       return "RESET";
+        default:                  return "NONE";
     }
 }
 
-// ================= Static Global Context =================
+// ================= Contexto Global =================
 
-/**
- * @brief Global application context containing the state of the pet, touch calibration, and UI elements.
- * 
- */
+struct UiWidgets {
+    lv_obj_t* screen_main = nullptr;
+    lv_obj_t* screen_reset = nullptr;
+
+    lv_obj_t* bar_hunger = nullptr;
+    lv_obj_t* bar_happiness = nullptr;
+    lv_obj_t* bar_energy = nullptr;
+    lv_obj_t* bar_hygiene = nullptr;
+    lv_obj_t* bar_health = nullptr;
+
+    lv_obj_t* stage = nullptr;
+    lv_obj_t* pet_img = nullptr;
+    lv_obj_t* status_lbl = nullptr;
+
+    std::array<lv_obj_t*, 4> btns{};
+    std::array<lv_obj_t*, 4> btn_lbls{};
+};
+
 struct App {
-    esp_lcd_panel_io_handle_t io = nullptr;     /**< Handle for the LCD panel I/O */
-    esp_lcd_panel_handle_t panel = nullptr;     /**< Handle for the LCD panel */
-    spi_device_handle_t touch_spi = nullptr;    /**< Handle for the touch SPI device */
+    esp_lcd_panel_io_handle_t io = nullptr;
+    esp_lcd_panel_handle_t panel = nullptr;
+    spi_device_handle_t touch_spi = nullptr;
 
-    SemaphoreHandle_t state_mutex = nullptr;        /**< Semaphore for synchronizing access to the application state */
-    SemaphoreHandle_t lcd_done_sem = nullptr;       /**< Semaphore for signaling completion of LCD operations */
-    QueueHandle_t action_queue = nullptr;           /**< Queue for handling incoming actions */
-    TaskHandle_t input_task = nullptr;              /**< Handle for the input processing task */
+    lv_display_t* disp = nullptr;
+    uint16_t* lv_buf1 = nullptr;
+    uint16_t* lv_buf2 = nullptr;
 
-    PetState pet{};                                 /**< State of the pet */
-    TouchCal cal{};                                 /**< Calibration data for the touch screen */
+    // Buffer do sprite pixel art (96x96 RGB565)
+    uint16_t* sprite_buf = nullptr;
+    lv_image_dsc_t sprite_dsc{};
 
-    Action active_reaction = Action::None;          /**< Currently active reaction of the pet */
-    TickType_t reaction_until = 0;                  /**< Time until the current reaction expires */
-    int pressed_btn = -1;                           /**< Index of the currently pressed button */
-    TickType_t pressed_until = 0;                   /**< Time until the current button press expires */
-    bool confirm_reset = false;                     /**< Flag indicating if the reset confirmation dialog is active */
-    volatile bool ui_dirty = true;                  /**< Flag indicating if the UI needs to be updated */
+    SemaphoreHandle_t state_mutex = nullptr;
+    QueueHandle_t action_queue = nullptr;
+    TaskHandle_t input_task = nullptr;
+    esp_timer_handle_t lv_tick_timer = nullptr;
 
-    static constexpr size_t kStripLines = 24U;                                                  /**< Number of lines to draw in each strip for the LCD */
-    static constexpr size_t kStripPixels = static_cast<size_t>(kScreenW) * kStripLines;         /**< Number of pixels in each strip for the LCD */
-    alignas(16) uint16_t strip_buf[2][kStripPixels]{};                                          /**< Buffer for storing pixel data for each strip */
-    uint8_t buf_idx = 0;
+    PetState pet{};
+    TouchCal cal{};
 
-    //---------------------------
-    // 4 buttons at the bottom of the 320x240 screen (y: 182..234)
-    //---------------------------
-    std::array<Button, 4> buttons{{
-        {{  8, 182,  82, 234}, Action::Feed,        "EAT",  rgb565(225, 120,  35)},
-        {{ 86, 182, 158, 234}, Action::Play,        "PLAY", rgb565( 45, 150, 235)},
-        {{162, 182, 234, 234}, Action::ToggleSleep, "SLP",  rgb565(120,  85, 215)},
-        {{238, 182, 312, 234}, Action::Clean,       "CLN",  rgb565( 40, 185, 110)},
+    Action active_reaction = Action::None;
+    TickType_t reaction_until = 0;
+    int pressed_btn = -1;
+    TickType_t pressed_until = 0;
+    bool confirm_reset = false;
+    volatile bool ui_dirty = true;
+
+    UiWidgets ui{};
+
+    std::array<ButtonDef, 4> buttons{{
+        {{  8, 184,  82, 232}, Action::Feed,        "EAT",  0xE17823},
+        {{ 86, 184, 158, 232}, Action::Play,        "PLAY", 0x2D96EB},
+        {{162, 184, 234, 232}, Action::ToggleSleep, "SLP",  0x7855D7},
+        {{238, 184, 312, 232}, Action::Clean,       "CLN",  0x28B96E},
     }};
 };
 
 App g_app;
 
-/**
- * @brief Callback function for handling color transformation completion events
- * 
- * @param user_ctx User context pointer
- * @return true if the event was handled successfully, false otherwise
- */
+// ================= Callbacks LVGL + esp_lcd =================
+
 bool IRAM_ATTR onColorTransDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* user_ctx) {
-    auto* sem = static_cast<SemaphoreHandle_t>(user_ctx);
-    BaseType_t hp = pdFALSE;
-    if (sem) {
-        xSemaphoreGiveFromISR(sem, &hp);
+    auto* disp = static_cast<lv_display_t*>(user_ctx);
+    if (disp) {
+        lv_display_flush_ready(disp);
     }
-    return hp == pdTRUE;
+    return false;
 }
 
-// ================= Draw Directly in Strips (Ping-Pong, Zero Heap) =================
-/**
- * @brief Fills a rectangle on the screen with a solid color
- * 
- * @param x0 X-coordinate of the top-left corner
- * @param y0 Y-coordinate of the top-left corner
- * @param x1 X-coordinate of the bottom-right corner
- * @param y1 Y-coordinate of the bottom-right corner
- * @param color The color to fill the rectangle with
- */
-void fillRect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t color) {
-    if (!g_app.panel) return;
-    if (x0 >= kScreenW || y0 >= kScreenH) return;
-    x1 = std::min<uint16_t>(x1, kScreenW);
-    y1 = std::min<uint16_t>(y1, kScreenH);
-    if (x1 <= x0 || y1 <= y0) return;
-
-    const uint16_t w = static_cast<uint16_t>(x1 - x0);
-    const uint16_t max_rows = static_cast<uint16_t>(App::kStripPixels / w);
-    if (max_rows == 0) return;
-
-    uint16_t cur_y = y0;
-    while (cur_y < y1) {
-        const uint16_t chunk_h = std::min<uint16_t>(max_rows, static_cast<uint16_t>(y1 - cur_y));
-        uint16_t* dst = g_app.strip_buf[g_app.buf_idx];
-        g_app.buf_idx ^= 1U;
-
-        std::fill_n(dst, static_cast<size_t>(w) * chunk_h, color);
-
-        if (g_app.lcd_done_sem) {
-            xSemaphoreTake(g_app.lcd_done_sem, portMAX_DELAY);
-        }
-        esp_lcd_panel_draw_bitmap(g_app.panel, x0, cur_y,
-                                    static_cast<uint16_t>(x0 + w),
-                                    static_cast<uint16_t>(cur_y + chunk_h),
-                                    dst);
-        cur_y = static_cast<uint16_t>(cur_y + chunk_h);
-    }
+void lvFlushCb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
+    (void)disp;
+    esp_lcd_panel_draw_bitmap(g_app.panel,
+                              area->x1,
+                              area->y1,
+                              area->x2 + 1,
+                              area->y2 + 1,
+                              px_map);
 }
 
-/**
- * @brief Returns the bitmap data for a character
- * 
- * @param c The character for which to retrieve bitmap data
- * @return constexpr std::array<uint8_t, 5> The bitmap data for the character
- */
-constexpr std::array<uint8_t, 5> glyph(char c) noexcept {
-    switch (c) {
-        case 'A': return {0x7E, 0x11, 0x11, 0x11, 0x7E};
-        case 'C': return {0x3C, 0x42, 0x42, 0x42, 0x24};
-        case 'E': return {0x7F, 0x49, 0x49, 0x49, 0x41};
-        case 'F': return {0x7F, 0x09, 0x09, 0x09, 0x01};
-        case 'G': return {0x3E, 0x41, 0x49, 0x49, 0x7A};
-        case 'H': return {0x7F, 0x08, 0x08, 0x08, 0x7F};
-        case 'I': return {0x00, 0x42, 0x7F, 0x42, 0x00};
-        case 'K': return {0x7F, 0x08, 0x14, 0x22, 0x41};
-        case 'L': return {0x7F, 0x40, 0x40, 0x40, 0x40};
-        case 'M': return {0x7F, 0x02, 0x0C, 0x02, 0x7F};
-        case 'N': return {0x7F, 0x04, 0x08, 0x10, 0x7F};
-        case 'O': return {0x3E, 0x41, 0x41, 0x41, 0x3E};
-        case 'P': return {0x7F, 0x11, 0x11, 0x11, 0x0E};
-        case 'R': return {0x7F, 0x11, 0x19, 0x25, 0x42};
-        case 'S': return {0x46, 0x49, 0x49, 0x49, 0x31};
-        case 'T': return {0x01, 0x01, 0x7F, 0x01, 0x01};
-        case 'U': return {0x3F, 0x40, 0x40, 0x40, 0x3F};
-        case 'V': return {0x1F, 0x20, 0x40, 0x20, 0x1F};
-        case 'W': return {0x7F, 0x20, 0x18, 0x20, 0x7F};
-        case 'X': return {0x63, 0x14, 0x08, 0x14, 0x63};
-        case 'Y': return {0x07, 0x08, 0x70, 0x08, 0x07};
-        case '?': return {0x02, 0x01, 0x51, 0x09, 0x06};
-        default:  return {0x00, 0x00, 0x00, 0x00, 0x00};
-    }
-}
-
-/**
- * @brief Draws text on the screen
- * 
- * @param x X-coordinate of the top-left corner
- * @param y Y-coordinate of the top-left corner
- * @param s The string to draw
- * @param fg Foreground color
- * @param bg Background color
- * @param scale Text scale factor
- */
-void drawText(uint16_t x, uint16_t y, const char* s, uint16_t fg, uint16_t bg, uint8_t scale = 1) {
-    if (!s) return;
-    if (scale == 0) scale = 1;
-    uint16_t cx = x;
-    for (const char* p = s; *p; ++p) {
-        if (cx + 5U * scale > kScreenW) break;
-        const auto g = glyph(*p);
-        fillRect(cx, y, static_cast<uint16_t>(cx + 5U * scale), static_cast<uint16_t>(y + 7U * scale), bg);
-        for (uint8_t col = 0; col < 5; ++col) {
-            for (uint8_t row = 0; row < 7; ++row) {
-                if (g[col] & (1U << row)) {
-                    const uint16_t px = static_cast<uint16_t>(cx + col * scale);
-                    const uint16_t py = static_cast<uint16_t>(y + row * scale);
-                    fillRect(px, py, static_cast<uint16_t>(px + scale), static_cast<uint16_t>(py + scale), fg);
-                }
-            }
-        }
-        cx = static_cast<uint16_t>(cx + 6U * scale);
-    }
+void lvTickCb(void* arg) {
+    (void)arg;
+    lv_tick_inc(2);
 }
 
 // ================= Feedback (LED RGB + Buzzer) =================
-/**
- * @brief Sets the RGB LED color
- * 
- * @param r Red component (true for on, false for off)
- * @param g Green component (true for on, false for off)
- * @param b Blue component (true for on, false for off)
- */
+
 void setLedRgb(bool r, bool g, bool b) {
     gpio_set_level(kLedR, r ? 0 : 1);
     gpio_set_level(kLedG, g ? 0 : 1);
     gpio_set_level(kLedB, b ? 0 : 1);
 }
 
-/**
- * @brief Triggers a beep sound
- * 
- * @param freq_hz Frequency of the beep sound in Hz
- * @param ms Duration of the beep sound in milliseconds
- */
 void beep(uint32_t freq_hz, uint32_t ms) {
     ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_1, freq_hz);
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 128);
@@ -347,13 +227,8 @@ void beep(uint32_t freq_hz, uint32_t ms) {
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
 }
 
-// ================= Game Logic (No NVS) =================
-/**
- * @brief Calculates the mood of the pet based on its state
- * 
- * @param p The pet's current state
- * @return The calculated mood
- */
+// ================= Lógica do Jogo (preservada) =================
+
 Mood calcMood(const PetState& p) noexcept {
     if (!p.alive || p.health == 0) return Mood::GameOver;
     if (p.sleeping) return Mood::Sleeping;
@@ -364,23 +239,10 @@ Mood calcMood(const PetState& p) noexcept {
     return Mood::Happy;
 }
 
-/**
- * @brief Clamps a value between 0 and 100
- * 
- * @param v The value to clamp
- * @return The clamped value
- */
 uint8_t clamp100(int v) noexcept {
     return static_cast<uint8_t>(std::clamp(v, 0, 100));
 }
 
-/**
- * @brief Applies an action to the pet
- * 
- * @param p The pet's current state
- * @param act The action to apply
- * @return true if the action was applied successfully, false otherwise
- */
 bool applyAction(PetState& p, Action act) noexcept {
     if (act == Action::Reset) {
         p = PetState{};
@@ -413,11 +275,6 @@ bool applyAction(PetState& p, Action act) noexcept {
     }
 }
 
-/**
- * @brief Updates the pet's state each game tick
- * 
- * @param p The pet's current state
- */
 void tickPet(PetState& p) noexcept {
     p.age_sec += 1U;
     if (!p.alive) return;
@@ -444,167 +301,153 @@ void tickPet(PetState& p) noexcept {
     }
 }
 
-// ================= Rendering (320x240) =================
-/**
- * @brief Draws a status bar
- * 
- * @param x X-coordinate of the top-left corner
- * @param y Y-coordinate of the top-left corner
- * @param w Width of the bar
- * @param tag Label for the bar
- * @param pct Percentage to fill the bar
- * @param col Color of the filled portion
- */
-void drawBar(uint16_t x, uint16_t y, uint16_t w, const char* tag, uint8_t pct, uint16_t col) {
-    drawText(x, static_cast<uint16_t>(y + 3), tag, rgb565(220, 225, 235), rgb565(18, 20, 28), 1);
-    const uint16_t bx = static_cast<uint16_t>(x + 24);
-    const uint16_t bw = static_cast<uint16_t>(w - 24);
-    fillRect(bx, y, static_cast<uint16_t>(bx + bw), static_cast<uint16_t>(y + 13), rgb565(50, 56, 70));
-    const uint16_t fw = static_cast<uint16_t>((static_cast<uint32_t>(bw - 4) * std::min<uint8_t>(pct, 100)) / 100U);
-    if (fw > 0) {
-        fillRect(static_cast<uint16_t>(bx + 2), static_cast<uint16_t>(y + 2),
-                 static_cast<uint16_t>(bx + 2 + fw), static_cast<uint16_t>(y + 11), col);
-    }
+// ================= Construção e Atualização LVGL =================
+
+const lv_font_t* hudFont() noexcept {
+#if LV_FONT_MONTSERRAT_12
+    return &lv_font_montserrat_12;
+#else
+    return &lv_font_montserrat_14;
+#endif
 }
 
-/**
- * @brief Draws the heads-up display (HUD)
- * 
- * @param p The pet's current state
- */
-void drawHud(const PetState& p) {
-    fillRect(0, 0, kScreenW, 56, rgb565(18, 20, 28));
-    drawBar(  8,  8, 150, "FOM", p.hunger,    rgb565(240, 130,  40));
-    drawBar(164,  8, 148, "FEL", p.happiness, rgb565(245, 210,  50));
-    drawBar(  8, 26, 150, "ENE", p.energy,    rgb565( 60, 175, 245));
-    drawBar(164, 26, 148, "HIG", p.hygiene,   rgb565( 65, 210, 120));
-    drawBar(  8, 43, 304, "SAU", p.health,    rgb565(230,  70, 100));
+const lv_font_t* titleFont() noexcept {
+#if LV_FONT_MONTSERRAT_20
+    return &lv_font_montserrat_20;
+#else
+    return &lv_font_montserrat_14;
+#endif
 }
 
-/**
- * @brief Draws the pet on the screen
- * 
- * @param p The pet's current state
- * @param reaction The action to display
- * @param alt Alternate sprite variant
- */
-void drawPet(const PetState& p, Action reaction, bool alt) {
-    const Mood mood = calcMood(p);
-    const bool sleeping = p.sleeping || mood == Mood::Sleeping;
-    const uint16_t bg = sleeping ? rgb565(12, 16, 36) : rgb565(24, 28, 38);
-    const uint16_t body = (mood == Mood::Sick || mood == Mood::GameOver)
-        ? rgb565(140, 195, 110) : rgb565(255, 214, 70);
+lv_obj_t* createHudBar(lv_obj_t* parent, const char* tag, int x, int y, int w, uint32_t hex_color) {
+    lv_obj_t* lbl = lv_label_create(parent);
+    lv_label_set_text(lbl, tag);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xDCE1EB), 0);
+    lv_obj_set_style_text_font(lbl, hudFont(), 0);
+    lv_obj_set_pos(lbl, x, y + 1);
 
-    fillRect(0, 56, kScreenW, 178, bg);
-
-    int ox = 0;
-    int by = alt ? 4 : 0;
-    if (sleeping) {
-        by = alt ? 2 : 0;
-    } else if (reaction == Action::Play) {
-        ox = alt ? 22 : -22;
-        by = alt ? 8 : 0;
-    } else if (reaction == Action::Clean) {
-        ox = alt ? -10 : 10;
-        by = alt ? 4 : 1;
-    }
-
-    const int cx = std::clamp(160 + ox, 72, 248);
-    const int cy = 116 + by;
-
-    fillRect(static_cast<uint16_t>(cx - 38), static_cast<uint16_t>(cy - 32),
-             static_cast<uint16_t>(cx + 38), static_cast<uint16_t>(cy + 32), body);
-
-    const uint16_t eye = rgb565(20, 20, 25);
-    if (sleeping) {
-        fillRect(static_cast<uint16_t>(cx - 22), static_cast<uint16_t>(cy - 2),
-                 static_cast<uint16_t>(cx - 8),  static_cast<uint16_t>(cy + 2), eye);
-        fillRect(static_cast<uint16_t>(cx + 8),  static_cast<uint16_t>(cy - 2),
-                 static_cast<uint16_t>(cx + 22), static_cast<uint16_t>(cy + 2), eye);
-    } else {
-        fillRect(static_cast<uint16_t>(cx - 20), static_cast<uint16_t>(cy - 12),
-                 static_cast<uint16_t>(cx - 8),  static_cast<uint16_t>(cy + 4), eye);
-        fillRect(static_cast<uint16_t>(cx + 8),  static_cast<uint16_t>(cy - 12),
-                 static_cast<uint16_t>(cx + 20), static_cast<uint16_t>(cy + 4), eye);
-    }
-
-    if (reaction == Action::Feed && !sleeping) {
-        const uint16_t mh = alt ? 14U : 6U;
-        fillRect(static_cast<uint16_t>(cx - 10), static_cast<uint16_t>(cy + 10),
-                 static_cast<uint16_t>(cx + 10), static_cast<uint16_t>(cy + 10 + mh), rgb565(190, 50, 70));
-        fillRect(static_cast<uint16_t>(cx - 26), 158, static_cast<uint16_t>(cx + 26), 172, rgb565(215, 220, 230));
-        fillRect(static_cast<uint16_t>(cx - 16), 150, static_cast<uint16_t>(cx + 16), 159, rgb565(245, 145, 45));
-    } else if (reaction == Action::Play && !sleeping) {
-        fillRect(static_cast<uint16_t>(cx - 18), static_cast<uint16_t>(cy + 14),
-                 static_cast<uint16_t>(cx + 18), static_cast<uint16_t>(cy + 20), rgb565(230, 70, 95));
-        const uint16_t sy = alt ? 68U : 84U;
-        fillRect(36, sy, 50, static_cast<uint16_t>(sy + 14), rgb565(255, 235, 80));
-        fillRect(270, sy, 284, static_cast<uint16_t>(sy + 14), rgb565(255, 235, 80));
-    } else if (reaction == Action::Clean && !sleeping) {
-        fillRect(static_cast<uint16_t>(cx - 10), static_cast<uint16_t>(cy + 14),
-                 static_cast<uint16_t>(cx + 10), static_cast<uint16_t>(cy + 20), rgb565(190, 50, 70));
-        const uint16_t by_b = alt ? 72U : 90U;
-        fillRect(static_cast<uint16_t>(cx - 60), by_b, static_cast<uint16_t>(cx - 44), static_cast<uint16_t>(by_b + 14), rgb565(90, 220, 255));
-        fillRect(static_cast<uint16_t>(cx + 44), static_cast<uint16_t>(by_b + 10), static_cast<uint16_t>(cx + 60), static_cast<uint16_t>(by_b + 24), rgb565(90, 220, 255));
-    } else {
-        const uint16_t mouth = (mood == Mood::GameOver) ? rgb565(215, 60, 60) : rgb565(190, 50, 70);
-        fillRect(static_cast<uint16_t>(cx - 10), static_cast<uint16_t>(cy + 14),
-                 static_cast<uint16_t>(cx + 10), static_cast<uint16_t>(cy + 20), mouth);
-    }
-
-    if (sleeping || reaction == Action::ToggleSleep) {
-        const uint16_t zy = alt ? 66U : 80U;
-        fillRect(static_cast<uint16_t>(cx + 48), zy, static_cast<uint16_t>(cx + 66), static_cast<uint16_t>(zy + 5), rgb565(180, 215, 255));
-        fillRect(static_cast<uint16_t>(cx + 48), zy + 11, static_cast<uint16_t>(cx + 66), static_cast<uint16_t>(zy + 16), rgb565(180, 215, 255));
-    }
-
-    if (!p.alive) {
-        drawText(94, 66, "GAME OVER", rgb565(255, 90, 90), bg, 2);
-    }
+    lv_obj_t* bar = lv_bar_create(parent);
+    lv_obj_set_size(bar, w - 34, 12);
+    lv_obj_set_pos(bar, x + 34, y);
+    lv_bar_set_range(bar, 0, 100);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0x323846), LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 3, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(hex_color), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(bar, 3, LV_PART_INDICATOR);
+    return bar;
 }
 
-/**
- * @brief Draws the on-screen buttons
- * 
- * @param pet The pet's current state
- * @param pressed_btn The index of the currently pressed button
- * @param confirm_reset Whether to display the reset confirmation dialog
- */
-void drawButtons(const PetState& pet, int pressed_btn, bool confirm_reset) {
-    if (confirm_reset) {
-        fillRect(0, 0, kScreenW, kScreenH, rgb565(30, 12, 16));
-        drawText(68, 44, "RESET PET?", rgb565(255, 220, 80), rgb565(30, 12, 16), 3);
-        fillRect(24, 118, 150, 198, rgb565(70, 130, 90));
-        drawText(48, 150, "VOLTAR", rgb565(255, 255, 255), rgb565(70, 130, 90), 2);
-        fillRect(170, 118, 296, 198, rgb565(210, 50, 50));
-        drawText(202, 150, "RESET", rgb565(255, 255, 255), rgb565(210, 50, 50), 2);
-        return;
-    }
+void buildUi() {
+    // --- Tela Principal ---
+    g_app.ui.screen_main = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(g_app.ui.screen_main, lv_color_hex(0x12141C), 0);
+    lv_obj_set_scrollbar_mode(g_app.ui.screen_main, LV_SCROLLBAR_MODE_OFF);
 
-    fillRect(0, 178, kScreenW, kScreenH, rgb565(14, 16, 22));
+    // Painel do HUD superior (y: 0..56)
+    lv_obj_t* hud = lv_obj_create(g_app.ui.screen_main);
+    lv_obj_set_size(hud, kScreenW, 56);
+    lv_obj_set_pos(hud, 0, 0);
+    lv_obj_set_style_bg_color(hud, lv_color_hex(0x12141C), 0);
+    lv_obj_set_style_border_width(hud, 0, 0);
+    lv_obj_set_style_pad_all(hud, 0, 0);
+    lv_obj_set_scrollbar_mode(hud, LV_SCROLLBAR_MODE_OFF);
+
+    g_app.ui.bar_hunger    = createHudBar(hud, "FOM",   8,  6, 148, 0xF08228);
+    g_app.ui.bar_happiness = createHudBar(hud, "FEL", 164,  6, 148, 0xF5D232);
+    g_app.ui.bar_energy    = createHudBar(hud, "ENE",   8, 22, 148, 0x3CAFF5);
+    g_app.ui.bar_hygiene   = createHudBar(hud, "HIG", 164, 22, 148, 0x41D278);
+    g_app.ui.bar_health    = createHudBar(hud, "SAU",   8, 39, 304, 0xE64664);
+
+    // Palco central do Pet (y: 56..178)
+    g_app.ui.stage = lv_obj_create(g_app.ui.screen_main);
+    lv_obj_set_size(g_app.ui.stage, kScreenW, 122);
+    lv_obj_set_pos(g_app.ui.stage, 0, 56);
+    lv_obj_set_style_bg_color(g_app.ui.stage, lv_color_hex(0x181C26), 0);
+    lv_obj_set_style_border_width(g_app.ui.stage, 0, 0);
+    lv_obj_set_style_radius(g_app.ui.stage, 0, 0);
+    lv_obj_set_style_pad_all(g_app.ui.stage, 0, 0);
+    lv_obj_set_scrollbar_mode(g_app.ui.stage, LV_SCROLLBAR_MODE_OFF);
+
+    g_app.ui.pet_img = lv_image_create(g_app.ui.stage);
+    pet_gfx::renderSprite(pet_gfx::SpritePose::Idle0, rgb565Swapped(24, 28, 38), g_app.sprite_buf);
+    pet_gfx::initImageDsc(g_app.sprite_dsc, g_app.sprite_buf);
+    lv_image_set_src(g_app.ui.pet_img, &g_app.sprite_dsc);
+    lv_obj_align(g_app.ui.pet_img, LV_ALIGN_CENTER, 0, 6);
+
+    g_app.ui.status_lbl = lv_label_create(g_app.ui.stage);
+    lv_label_set_text(g_app.ui.status_lbl, "");
+    lv_obj_set_style_text_color(g_app.ui.status_lbl, lv_color_hex(0xFF5A5A), 0);
+    lv_obj_set_style_text_font(g_app.ui.status_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_align(g_app.ui.status_lbl, LV_ALIGN_TOP_MID, 0, 4);
+
+    // 4 botões inferiores (y: 184..232)
     for (size_t i = 0; i < g_app.buttons.size(); ++i) {
         const auto& b = g_app.buttons[i];
-        const bool is_pressed = (pressed_btn == static_cast<int>(i));
-        const uint16_t bg = is_pressed ? rgb565(250, 250, 255) : b.color;
-        const uint16_t fg = is_pressed ? rgb565(15, 18, 26) : rgb565(255, 255, 255);
+        lv_obj_t* btn = lv_button_create(g_app.ui.screen_main);
+        lv_obj_set_pos(btn, b.bounds.x0, b.bounds.y0);
+        lv_obj_set_size(btn, b.bounds.x1 - b.bounds.x0, b.bounds.y1 - b.bounds.y0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(b.hex_color), 0);
+        lv_obj_set_style_border_color(btn, lv_color_hex(0xE1E6F0), 0);
+        lv_obj_set_style_border_width(btn, 2, 0);
+        lv_obj_set_style_radius(btn, 8, 0);
 
-        fillRect(b.bounds.x0, b.bounds.y0, b.bounds.x1, b.bounds.y1, rgb565(225, 230, 240));
-        fillRect(static_cast<uint16_t>(b.bounds.x0 + 2), static_cast<uint16_t>(b.bounds.y0 + 2),
-                 static_cast<uint16_t>(b.bounds.x1 - 2), static_cast<uint16_t>(b.bounds.y1 - 2), bg);
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, b.label);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_obj_center(lbl);
 
-        const char* lbl = (b.action == Action::ToggleSleep && pet.sleeping) ? "WAKE" : b.label;
-        const uint16_t mid_x = static_cast<uint16_t>((b.bounds.x0 + b.bounds.x1) / 2);
-        const uint16_t tx = static_cast<uint16_t>(mid_x - (std::strlen(lbl) * 12U) / 2U);
-        drawText(tx, static_cast<uint16_t>(b.bounds.y0 + 20), lbl, fg, bg, 2);
+        g_app.ui.btns[i] = btn;
+        g_app.ui.btn_lbls[i] = lbl;
     }
+
+    // --- Tela de Confirmação de Reset ---
+    g_app.ui.screen_reset = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(g_app.ui.screen_reset, lv_color_hex(0x1E0C10), 0);
+    lv_obj_set_scrollbar_mode(g_app.ui.screen_reset, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t* title = lv_label_create(g_app.ui.screen_reset);
+    lv_label_set_text(title, "RESET PET?");
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFDC50), 0);
+    lv_obj_set_style_text_font(title, titleFont(), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 44);
+
+    lv_obj_t* btn_cancel = lv_button_create(g_app.ui.screen_reset);
+    lv_obj_set_pos(btn_cancel, 24, 118);
+    lv_obj_set_size(btn_cancel, 126, 80);
+    lv_obj_set_style_bg_color(btn_cancel, lv_color_hex(0x46825A), 0);
+    lv_obj_t* lbl_c = lv_label_create(btn_cancel);
+    lv_label_set_text(lbl_c, "VOLTAR");
+    lv_obj_set_style_text_font(lbl_c, &lv_font_montserrat_14, 0);
+    lv_obj_center(lbl_c);
+
+    lv_obj_t* btn_ok = lv_button_create(g_app.ui.screen_reset);
+    lv_obj_set_pos(btn_ok, 170, 118);
+    lv_obj_set_size(btn_ok, 126, 80);
+    lv_obj_set_style_bg_color(btn_ok, lv_color_hex(0xD23232), 0);
+    lv_obj_t* lbl_o = lv_label_create(btn_ok);
+    lv_label_set_text(lbl_o, "RESET");
+    lv_obj_set_style_text_font(lbl_o, &lv_font_montserrat_14, 0);
+    lv_obj_center(lbl_o);
+
+    lv_screen_load(g_app.ui.screen_main);
 }
 
-// ================= Touch XPT2046 =================
-/**
- * @brief Interrupt service routine for touch events
- * 
- * @param arg Pointer to the task handle
- */
+pet_gfx::SpritePose selectPose(const PetState& p, Action reaction, bool alt) noexcept {
+    const Mood mood = calcMood(p);
+    if (mood == Mood::GameOver) return pet_gfx::SpritePose::GameOver;
+    if (p.sleeping || mood == Mood::Sleeping) {
+        return alt ? pet_gfx::SpritePose::Sleep1 : pet_gfx::SpritePose::Sleep0;
+    }
+    if (reaction == Action::Feed)  return alt ? pet_gfx::SpritePose::Feed1  : pet_gfx::SpritePose::Feed0;
+    if (reaction == Action::Play)  return alt ? pet_gfx::SpritePose::Play1  : pet_gfx::SpritePose::Play0;
+    if (reaction == Action::Clean) return alt ? pet_gfx::SpritePose::Clean1 : pet_gfx::SpritePose::Clean0;
+    if (mood == Mood::Sick)        return alt ? pet_gfx::SpritePose::Sick1  : pet_gfx::SpritePose::Sick0;
+    return alt ? pet_gfx::SpritePose::Idle1 : pet_gfx::SpritePose::Idle0;
+}
+
+// ================= Touch XPT2046 (preservado) =================
+
 void IRAM_ATTR touchIsr(void* arg) {
     auto* th = static_cast<TaskHandle_t>(arg);
     BaseType_t hp = pdFALSE;
@@ -612,12 +455,6 @@ void IRAM_ATTR touchIsr(void* arg) {
     if (hp == pdTRUE) portYIELD_FROM_ISR();
 }
 
-/**
- * @brief Reads a command from the touch screen
- * 
- * @param cmd The command to read
- * @return uint16_t The result of the read operation
- */
 uint16_t readTouchCmd(uint8_t cmd) {
     uint8_t tx[3] = {cmd, 0, 0};
     uint8_t rx[3] = {0, 0, 0};
@@ -629,21 +466,6 @@ uint16_t readTouchCmd(uint8_t cmd) {
     return static_cast<uint16_t>(((rx[1] << 8) | rx[2]) >> 3);
 }
 
-/**
- * @brief Reads the touch position with debouncing and filtering
- * 
- * In readTouchPx(), the function reads the touch position from the touch screen controller. 
- * It performs multiple readings to filter out noise and ensure a valid touch position is obtained. 
- * The function checks if the touch interrupt pin is active, and if so, it reads the raw X and Y 
- * coordinates multiple times. Valid readings are stored, sorted, and the median value is calculated 
- * to reduce the effect of outliers. The final touch coordinates are then scaled and adjusted based on 
- * the calibration settings before being returned.
- * 
- * @param out_x output parameter for the X-coordinate of the touch position
- * @param out_y output parameter for the Y-coordinate of the touch position
- * @return true if a valid touch position is obtained
- * @return false if no valid touch position is obtained
- */
 bool readTouchPx(uint16_t& out_x, uint16_t& out_y) {
     if (gpio_get_level(kTouchIrq) != 0) return false;
 
@@ -682,11 +504,7 @@ bool readTouchPx(uint16_t& out_x, uint16_t& out_y) {
 }
 
 // ================= Tasks FreeRTOS =================
-/**
- * @brief Input task for handling touch input
- * 
- * @param arg 
- */
+
 void inputTask(void* arg) {
     (void)arg;
     TickType_t press_start = 0;
@@ -694,7 +512,6 @@ void inputTask(void* arg) {
     bool down = false;
     bool long_fired = false;
     uint8_t release_cnt = 0;
-    uint16_t last_x = 0, last_y = 0;
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, down ? pdMS_TO_TICKS(8) : portMAX_DELAY);
@@ -705,9 +522,6 @@ void inputTask(void* arg) {
 
         if (active) {
             release_cnt = 0;
-            last_x = x;
-            last_y = y;
-
             if (!down) {
                 down = true;
                 long_fired = false;
@@ -754,18 +568,11 @@ void inputTask(void* arg) {
             if (++release_cnt >= 2U) {
                 down = false;
                 release_cnt = 0;
-                (void)last_x;
-                (void)last_y;
             }
         }
     }
 }
 
-/**
- * @brief Game task for handling game logic
- * 
- * @param arg 
- */
 void gameTask(void* arg) {
     (void)arg;
     Action act = Action::None;
@@ -798,59 +605,106 @@ void gameTask(void* arg) {
     }
 }
 
-/**
- * @brief UI task for handling display updates
- * 
- * @param arg 
- */
 void uiTask(void* arg) {
     (void)arg;
-    bool alt = false;
+    buildUi();
+
+    PetState last_pet{};
+    bool last_pet_valid = false;
     bool last_confirm = false;
-    uint8_t anim_div = 0;
+    int last_pressed_btn = -1;
+    bool last_sleeping_lbl = false;
+    auto last_pose = pet_gfx::SpritePose::Count;
+    bool alt = false;
+    TickType_t last_anim = xTaskGetTickCount();
 
     for (;;) {
         PetState pet{};
         Action reaction = Action::None;
         int pressed_btn = -1;
         bool confirm_reset = false;
-        bool should_draw = false;
         const TickType_t now = xTaskGetTickCount();
 
-        if (xSemaphoreTake(g_app.state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (xSemaphoreTake(g_app.state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
             if (g_app.active_reaction != Action::None && now >= g_app.reaction_until) {
                 g_app.active_reaction = Action::None;
-                g_app.ui_dirty = true;
             }
             if (g_app.pressed_btn >= 0 && now >= g_app.pressed_until) {
                 g_app.pressed_btn = -1;
-                g_app.ui_dirty = true;
             }
-            if (++anim_div >= 3U) {
-                anim_div = 0;
-                alt = !alt;
-                g_app.ui_dirty = true;
-            }
-            should_draw = g_app.ui_dirty;
-            g_app.ui_dirty = false;
             pet = g_app.pet;
             reaction = g_app.active_reaction;
             pressed_btn = g_app.pressed_btn;
             confirm_reset = g_app.confirm_reset;
+            g_app.ui_dirty = false;
             xSemaphoreGive(g_app.state_mutex);
         }
 
-        if (should_draw) {
-            if (confirm_reset != last_confirm) {
-                fillRect(0, 0, kScreenW, kScreenH, rgb565(14, 16, 22));
-                last_confirm = confirm_reset;
+        // Alterna frame de animação a cada ~350 ms
+        if ((now - last_anim) >= pdMS_TO_TICKS(350)) {
+            last_anim = now;
+            alt = !alt;
+        }
+
+        // 1. Troca de tela (principal vs confirmação de reset)
+        if (confirm_reset != last_confirm) {
+            last_confirm = confirm_reset;
+            lv_screen_load(confirm_reset ? g_app.ui.screen_reset : g_app.ui.screen_main);
+        }
+
+        if (!confirm_reset) {
+            // 2. Atualiza apenas as barras que mudaram
+            if (!last_pet_valid || pet.hunger != last_pet.hunger) {
+                lv_bar_set_value(g_app.ui.bar_hunger, pet.hunger, LV_ANIM_OFF);
+            }
+            if (!last_pet_valid || pet.happiness != last_pet.happiness) {
+                lv_bar_set_value(g_app.ui.bar_happiness, pet.happiness, LV_ANIM_OFF);
+            }
+            if (!last_pet_valid || pet.energy != last_pet.energy) {
+                lv_bar_set_value(g_app.ui.bar_energy, pet.energy, LV_ANIM_OFF);
+            }
+            if (!last_pet_valid || pet.hygiene != last_pet.hygiene) {
+                lv_bar_set_value(g_app.ui.bar_hygiene, pet.hygiene, LV_ANIM_OFF);
+            }
+            if (!last_pet_valid || pet.health != last_pet.health) {
+                lv_bar_set_value(g_app.ui.bar_health, pet.health, LV_ANIM_OFF);
             }
 
-            drawButtons(pet, pressed_btn, confirm_reset);
-            if (!confirm_reset) {
-                drawHud(pet);
-                drawPet(pet, reaction, alt);
+            // 3. Atualiza label SLP/WAKE somente quando muda
+            if (!last_pet_valid || pet.sleeping != last_sleeping_lbl) {
+                last_sleeping_lbl = pet.sleeping;
+                lv_label_set_text(g_app.ui.btn_lbls[2], pet.sleeping ? "WAKE" : "SLP");
+                lv_obj_set_style_bg_color(g_app.ui.stage,
+                                          lv_color_hex(pet.sleeping ? 0x0C1024 : 0x181C26), 0);
+            }
 
+            // 4. Atualiza destaque do botão pressionado
+            if (pressed_btn != last_pressed_btn) {
+                for (size_t i = 0; i < g_app.buttons.size(); ++i) {
+                    const bool is_p = (pressed_btn == static_cast<int>(i));
+                    lv_obj_set_style_bg_color(g_app.ui.btns[i],
+                                              lv_color_hex(is_p ? 0xFAFAFF : g_app.buttons[i].hex_color), 0);
+                    lv_obj_set_style_text_color(g_app.ui.btn_lbls[i],
+                                                lv_color_hex(is_p ? 0x0F121A : 0xFFFFFF), 0);
+                }
+                last_pressed_btn = pressed_btn;
+            }
+
+            // 5. Atualiza sprite pixel art apenas se a pose mudou
+            const auto pose = selectPose(pet, reaction, alt);
+            if (pose != last_pose) {
+                last_pose = pose;
+                const uint16_t stage_bg = pet.sleeping
+                    ? rgb565Swapped(12, 16, 36)
+                    : rgb565Swapped(24, 28, 38);
+                pet_gfx::renderSprite(pose, stage_bg, g_app.sprite_buf);
+                lv_image_set_src(g_app.ui.pet_img, &g_app.sprite_dsc);
+                lv_obj_invalidate(g_app.ui.pet_img);
+            }
+
+            // 6. Status textual (GAME OVER) + LED RGB
+            if (!last_pet_valid || pet.alive != last_pet.alive || pet.sleeping != last_pet.sleeping) {
+                lv_label_set_text(g_app.ui.status_lbl, pet.alive ? "" : "GAME OVER");
                 if (!pet.alive) {
                     setLedRgb(true, false, false);
                 } else if (pet.sleeping) {
@@ -859,24 +713,22 @@ void uiTask(void* arg) {
                     setLedRgb(false, true, false);
                 }
             }
+
+            last_pet = pet;
+            last_pet_valid = true;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(90));
+        const uint32_t delay_ms = lv_timer_handler();
+        vTaskDelay(pdMS_TO_TICKS(std::clamp<uint32_t>(delay_ms, 5, 30)));
     }
 }
 
 } // namespace
 
-/**
- * @brief Main application task
- */
 extern "C" void app_main(void) {
     g_app.pet = PetState{};
 
-    g_app.lcd_done_sem = xSemaphoreCreateBinary();
-    xSemaphoreGive(g_app.lcd_done_sem);
-
-    // LED RGB
+    // LED RGB (ativo-baixo)
     gpio_config_t led_cfg{};
     led_cfg.pin_bit_mask = (1ULL << kLedR) | (1ULL << kLedG) | (1ULL << kLedB);
     led_cfg.mode = GPIO_MODE_OUTPUT;
@@ -913,6 +765,35 @@ extern "C" void app_main(void) {
     a_ch.duty = 0;
     ESP_ERROR_CHECK(ledc_channel_config(&a_ch));
 
+    // Buffers DMA ping-pong para LVGL (320 x 24 px cada)
+    constexpr size_t kBufLines = 24U;
+    constexpr size_t kBufBytes = static_cast<size_t>(kScreenW) * kBufLines * sizeof(uint16_t);
+    g_app.lv_buf1 = static_cast<uint16_t*>(heap_caps_malloc(kBufBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    g_app.lv_buf2 = static_cast<uint16_t*>(heap_caps_malloc(kBufBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    assert(g_app.lv_buf1 && g_app.lv_buf2);
+
+    // Buffer do sprite pixel art (96x96 RGB565)
+    constexpr size_t kSpriteBytes = static_cast<size_t>(pet_gfx::kSpriteW) * pet_gfx::kSpriteH * sizeof(uint16_t);
+    g_app.sprite_buf = static_cast<uint16_t*>(heap_caps_malloc(kSpriteBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    assert(g_app.sprite_buf);
+
+    // Inicializa LVGL
+    lv_init();
+    g_app.disp = lv_display_create(kScreenW, kScreenH);
+    lv_display_set_flush_cb(g_app.disp, lvFlushCb);
+    lv_display_set_buffers(g_app.disp, g_app.lv_buf1, g_app.lv_buf2, kBufBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+
+    // Timer de tick LVGL (2 ms)
+    const esp_timer_create_args_t tick_args = {
+        .callback = lvTickCb,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "lv_tick",
+        .skip_unhandled_events = true
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &g_app.lv_tick_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(g_app.lv_tick_timer, 2000));
+
     // SPI2 -> ILI9341
     spi_bus_config_t lcd_bus{};
     lcd_bus.mosi_io_num = kLcdMosi;
@@ -920,7 +801,7 @@ extern "C" void app_main(void) {
     lcd_bus.sclk_io_num = kLcdSclk;
     lcd_bus.quadwp_io_num = -1;
     lcd_bus.quadhd_io_num = -1;
-    lcd_bus.max_transfer_sz = static_cast<int>(App::kStripPixels * sizeof(uint16_t));
+    lcd_bus.max_transfer_sz = static_cast<int>(kBufBytes);
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &lcd_bus, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_spi_config_t io_cfg{};
@@ -932,7 +813,7 @@ extern "C" void app_main(void) {
     io_cfg.lcd_cmd_bits = 8;
     io_cfg.lcd_param_bits = 8;
     io_cfg.on_color_trans_done = onColorTransDone;
-    io_cfg.user_ctx = g_app.lcd_done_sem;
+    io_cfg.user_ctx = g_app.disp;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI2_HOST, &io_cfg, &g_app.io));
 
     esp_lcd_panel_dev_config_t p_cfg{};
@@ -941,7 +822,6 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(g_app.io, &p_cfg, &g_app.panel));
     ESP_ERROR_CHECK(esp_lcd_panel_reset(g_app.panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(g_app.panel));
-
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(g_app.panel, false));
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(g_app.panel, false, true));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(g_app.panel, true));
@@ -966,7 +846,7 @@ extern "C" void app_main(void) {
     g_app.state_mutex = xSemaphoreCreateMutex();
     g_app.action_queue = xQueueCreate(8, sizeof(Action));
 
-    xTaskCreatePinnedToCore(uiTask, "ui", 6144, nullptr, 4, nullptr, 1);
+    xTaskCreatePinnedToCore(uiTask, "ui", 8192, nullptr, 4, nullptr, 1);
     xTaskCreatePinnedToCore(gameTask, "game", 4096, nullptr, 5, nullptr, 0);
     xTaskCreatePinnedToCore(inputTask, "input", 4096, nullptr, 6, &g_app.input_task, 1);
 
@@ -978,5 +858,5 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(gpio_install_isr_service(0));
     ESP_ERROR_CHECK(gpio_isr_handler_add(kTouchIrq, touchIsr, g_app.input_task));
 
-    ESP_LOGI(kTag, "CYD Tamagotchi 320x240 started");
+    ESP_LOGI(kTag, "CYD Tamagotchi (LVGL + Pixel Art) 320x240 started");
 }
