@@ -9,10 +9,12 @@
  * 
  */
 
+#pragma once
+
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 
-#define BOARD_SCREEN_WIDTH      320U             /**< Width of the screen */
+#define BOARD_SCREEN_WIDTH      320U            /**< Width of the screen */
 #define BOARD_SCREEN_HEIGHT     240U            /**< Height of the screen */
 
 #define BOARD_LCD_MOSI          GPIO_NUM_13     /**< Master Out Slave In for LCD */
