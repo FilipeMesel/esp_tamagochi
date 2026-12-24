@@ -4,6 +4,8 @@
 #include <cstring>
 
 #include "board_config.hpp"
+#include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -12,6 +14,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -19,12 +22,12 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "pet_sprites.hpp"
+#include "sd_save.hpp"
 
 namespace {
 
 constexpr const char* kTag = "CYD_TAMA";
 
-// ================= Pinout ESP32-2432S028R (CYD) =================
 constexpr uint16_t kScreenW = BOARD_SCREEN_WIDTH;
 constexpr uint16_t kScreenH = BOARD_SCREEN_HEIGHT;
 
@@ -35,17 +38,21 @@ constexpr gpio_num_t kLcdCs   = BOARD_LCD_CS;
 constexpr gpio_num_t kLcdDc   = BOARD_LCD_DC;
 constexpr gpio_num_t kLcdBl   = BOARD_LCD_BL;
 
+constexpr gpio_num_t kSdCs    = BOARD_SD_CS;
+
 constexpr gpio_num_t kTouchClk  = BOARD_TOUCH_CLK;
 constexpr gpio_num_t kTouchMosi = BOARD_TOUCH_MOSI;
 constexpr gpio_num_t kTouchMiso = BOARD_TOUCH_MISO;
 constexpr gpio_num_t kTouchCs   = BOARD_TOUCH_CS;
 constexpr gpio_num_t kTouchIrq  = BOARD_TOUCH_IRQ;
 
-constexpr gpio_num_t kLedR = BOARD_LED_R;   /**< Active in low level */
-constexpr gpio_num_t kLedG = BOARD_LED_G;   /**< Active in low level */
-constexpr gpio_num_t kLedB = BOARD_LED_B;   /**< Active in low level */
+constexpr gpio_num_t kLedR = BOARD_LED_R;
+constexpr gpio_num_t kLedG = BOARD_LED_G;
+constexpr gpio_num_t kLedB = BOARD_LED_B;
 
 constexpr gpio_num_t kAudioPin = BOARD_AUDIO_PIN;
+
+constexpr size_t kButtonCount = 5;
 
 constexpr uint16_t rgb565Swapped(uint8_t r, uint8_t g, uint8_t b) noexcept {
     const uint16_t c = static_cast<uint16_t>(((r & 0xF8U) << 8) |
@@ -58,14 +65,13 @@ constexpr uint16_t rgb565Swapped(uint8_t r, uint8_t g, uint8_t b) noexcept {
 #endif
 }
 
-// ================= Tipos do Jogo (preservados) =================
-
 enum class Action : uint8_t {
     None = 0,
     Feed,
     Play,
     ToggleSleep,
     Clean,
+    Save,
     Reset
 };
 
@@ -79,6 +85,12 @@ enum class Mood : uint8_t {
     GameOver
 };
 
+enum class NoticeKind : uint8_t {
+    None = 0,
+    SavedOk,
+    SaveError
+};
+
 struct PetState {
     uint8_t hunger = 80;
     uint8_t happiness = 80;
@@ -89,6 +101,32 @@ struct PetState {
     bool sleeping = false;
     bool alive = true;
 };
+
+sd_save::PersistedPetState toPersisted(const PetState& p) noexcept {
+    sd_save::PersistedPetState out{};
+    out.hunger = p.hunger;
+    out.happiness = p.happiness;
+    out.energy = p.energy;
+    out.hygiene = p.hygiene;
+    out.health = p.health;
+    out.age_sec = p.age_sec;
+    out.sleeping = p.sleeping ? 1U : 0U;
+    out.alive = p.alive ? 1U : 0U;
+    return out;
+}
+
+PetState fromPersisted(const sd_save::PersistedPetState& in) noexcept {
+    PetState p{};
+    p.hunger = in.hunger;
+    p.happiness = in.happiness;
+    p.energy = in.energy;
+    p.hygiene = in.hygiene;
+    p.health = in.health;
+    p.age_sec = in.age_sec;
+    p.sleeping = (in.sleeping != 0U);
+    p.alive = (in.alive != 0U);
+    return p;
+}
 
 struct TouchCal {
     int32_t x_min = 310;
@@ -120,12 +158,11 @@ const char* actionName(Action a) noexcept {
         case Action::Play:        return "PLAY";
         case Action::ToggleSleep: return "SLP";
         case Action::Clean:       return "CLN";
+        case Action::Save:        return "SAVE";
         case Action::Reset:       return "RESET";
         default:                  return "NONE";
     }
 }
-
-// ================= Contexto Global =================
 
 struct UiWidgets {
     lv_obj_t* screen_main = nullptr;
@@ -141,33 +178,38 @@ struct UiWidgets {
     lv_obj_t* pet_img = nullptr;
     lv_obj_t* status_lbl = nullptr;
 
-    std::array<lv_obj_t*, 4> btns{};
-    std::array<lv_obj_t*, 4> btn_lbls{};
+    std::array<lv_obj_t*, kButtonCount> btns{};
+    std::array<lv_obj_t*, kButtonCount> btn_lbls{};
 };
 
 struct App {
     esp_lcd_panel_io_handle_t io = nullptr;
     esp_lcd_panel_handle_t panel = nullptr;
-    spi_device_handle_t touch_spi = nullptr;
 
     lv_display_t* disp = nullptr;
     uint16_t* lv_buf1 = nullptr;
     uint16_t* lv_buf2 = nullptr;
 
-    // Buffer do sprite pixel art (96x96 RGB565)
     uint16_t* sprite_buf = nullptr;
     lv_image_dsc_t sprite_dsc{};
 
     SemaphoreHandle_t state_mutex = nullptr;
+    SemaphoreHandle_t spi2_mutex = nullptr;
+    SemaphoreHandle_t flush_done_sem = nullptr;
     QueueHandle_t action_queue = nullptr;
     TaskHandle_t input_task = nullptr;
     esp_timer_handle_t lv_tick_timer = nullptr;
+
+    sd_save::Manager sd{};
 
     PetState pet{};
     TouchCal cal{};
 
     Action active_reaction = Action::None;
     TickType_t reaction_until = 0;
+    NoticeKind notice = NoticeKind::None;
+    TickType_t notice_until = 0;
+
     int pressed_btn = -1;
     TickType_t pressed_until = 0;
     bool confirm_reset = false;
@@ -175,42 +217,57 @@ struct App {
 
     UiWidgets ui{};
 
-    std::array<ButtonDef, 4> buttons{{
-        {{  8, 184,  82, 232}, Action::Feed,        "EAT",  0xE17823},
-        {{ 86, 184, 158, 232}, Action::Play,        "PLAY", 0x2D96EB},
-        {{162, 184, 234, 232}, Action::ToggleSleep, "SLP",  0x7855D7},
-        {{238, 184, 312, 232}, Action::Clean,       "CLN",  0x28B96E},
+    // 5 botoes dentro de 320px (largura 60px + gap 4px, ultimo 48px -> 8..312)
+    std::array<ButtonDef, kButtonCount> buttons{{
+        {{  8, 184,  68, 232}, Action::Feed,        "EAT",  0xE17823},
+        {{ 72, 184, 132, 232}, Action::Play,        "PLAY", 0x2D96EB},
+        {{136, 184, 196, 232}, Action::ToggleSleep, "SLP",  0x7855D7},
+        {{200, 184, 260, 232}, Action::Clean,       "CLN",  0x28B96E},
+        {{264, 184, 312, 232}, Action::Save,        "SAVE", 0xC89D1A},
     }};
 };
 
 App g_app;
-
-// ================= Callbacks LVGL + esp_lcd =================
 
 bool IRAM_ATTR onColorTransDone(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* user_ctx) {
     auto* disp = static_cast<lv_display_t*>(user_ctx);
     if (disp) {
         lv_display_flush_ready(disp);
     }
-    return false;
+    BaseType_t hp = pdFALSE;
+    if (g_app.flush_done_sem) {
+        xSemaphoreGiveFromISR(g_app.flush_done_sem, &hp);
+    }
+    return hp == pdTRUE;
 }
 
 void lvFlushCb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
     (void)disp;
+    if (g_app.spi2_mutex) {
+        xSemaphoreTake(g_app.spi2_mutex, portMAX_DELAY);
+    }
+    if (g_app.flush_done_sem) {
+        xSemaphoreTake(g_app.flush_done_sem, 0);
+    }
     esp_lcd_panel_draw_bitmap(g_app.panel,
                               area->x1,
                               area->y1,
                               area->x2 + 1,
                               area->y2 + 1,
                               px_map);
+    if (g_app.flush_done_sem) {
+        xSemaphoreTake(g_app.flush_done_sem, pdMS_TO_TICKS(100));
+        xSemaphoreGive(g_app.flush_done_sem);
+    }
+    if (g_app.spi2_mutex) {
+        xSemaphoreGive(g_app.spi2_mutex);
+    }
 }
 
 void lvTickCb(void* arg) {
     (void)arg;
     lv_tick_inc(2);
 }
-
-// ================= Feedback (LED RGB + Buzzer) =================
 
 void setLedRgb(bool r, bool g, bool b) {
     gpio_set_level(kLedR, r ? 0 : 1);
@@ -226,8 +283,6 @@ void beep(uint32_t freq_hz, uint32_t ms) {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
 }
-
-// ================= Lógica do Jogo (preservada) =================
 
 Mood calcMood(const PetState& p) noexcept {
     if (!p.alive || p.health == 0) return Mood::GameOver;
@@ -247,6 +302,9 @@ bool applyAction(PetState& p, Action act) noexcept {
     if (act == Action::Reset) {
         p = PetState{};
         return true;
+    }
+    if (act == Action::Save) {
+        return true; // Persistencia tratada fora do mutex de estado
     }
     if (!p.alive) return false;
 
@@ -301,8 +359,6 @@ void tickPet(PetState& p) noexcept {
     }
 }
 
-// ================= Construção e Atualização LVGL =================
-
 const lv_font_t* hudFont() noexcept {
 #if LV_FONT_MONTSERRAT_12
     return &lv_font_montserrat_12;
@@ -338,12 +394,10 @@ lv_obj_t* createHudBar(lv_obj_t* parent, const char* tag, int x, int y, int w, u
 }
 
 void buildUi() {
-    // --- Tela Principal ---
     g_app.ui.screen_main = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(g_app.ui.screen_main, lv_color_hex(0x12141C), 0);
     lv_obj_set_scrollbar_mode(g_app.ui.screen_main, LV_SCROLLBAR_MODE_OFF);
 
-    // Painel do HUD superior (y: 0..56)
     lv_obj_t* hud = lv_obj_create(g_app.ui.screen_main);
     lv_obj_set_size(hud, kScreenW, 56);
     lv_obj_set_pos(hud, 0, 0);
@@ -358,7 +412,6 @@ void buildUi() {
     g_app.ui.bar_hygiene   = createHudBar(hud, "HIG", 164, 22, 148, 0x41D278);
     g_app.ui.bar_health    = createHudBar(hud, "SAU",   8, 39, 304, 0xE64664);
 
-    // Palco central do Pet (y: 56..178)
     g_app.ui.stage = lv_obj_create(g_app.ui.screen_main);
     lv_obj_set_size(g_app.ui.stage, kScreenW, 122);
     lv_obj_set_pos(g_app.ui.stage, 0, 56);
@@ -380,7 +433,6 @@ void buildUi() {
     lv_obj_set_style_text_font(g_app.ui.status_lbl, &lv_font_montserrat_14, 0);
     lv_obj_align(g_app.ui.status_lbl, LV_ALIGN_TOP_MID, 0, 4);
 
-    // 4 botões inferiores (y: 184..232)
     for (size_t i = 0; i < g_app.buttons.size(); ++i) {
         const auto& b = g_app.buttons[i];
         lv_obj_t* btn = lv_button_create(g_app.ui.screen_main);
@@ -394,14 +446,13 @@ void buildUi() {
         lv_obj_t* lbl = lv_label_create(btn);
         lv_label_set_text(lbl, b.label);
         lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_font(lbl, hudFont(), 0);
         lv_obj_center(lbl);
 
         g_app.ui.btns[i] = btn;
         g_app.ui.btn_lbls[i] = lbl;
     }
 
-    // --- Tela de Confirmação de Reset ---
     g_app.ui.screen_reset = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(g_app.ui.screen_reset, lv_color_hex(0x1E0C10), 0);
     lv_obj_set_scrollbar_mode(g_app.ui.screen_reset, LV_SCROLLBAR_MODE_OFF);
@@ -446,8 +497,6 @@ pet_gfx::SpritePose selectPose(const PetState& p, Action reaction, bool alt) noe
     return alt ? pet_gfx::SpritePose::Idle1 : pet_gfx::SpritePose::Idle0;
 }
 
-// ================= Touch XPT2046 (preservado) =================
-
 void IRAM_ATTR touchIsr(void* arg) {
     auto* th = static_cast<TaskHandle_t>(arg);
     BaseType_t hp = pdFALSE;
@@ -455,15 +504,47 @@ void IRAM_ATTR touchIsr(void* arg) {
     if (hp == pdTRUE) portYIELD_FROM_ISR();
 }
 
+void initTouchBitBang() {
+    gpio_config_t out_cfg{};
+    out_cfg.pin_bit_mask = (1ULL << kTouchClk) | (1ULL << kTouchMosi) | (1ULL << kTouchCs);
+    out_cfg.mode = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&out_cfg));
+
+    gpio_config_t in_cfg{};
+    in_cfg.pin_bit_mask = (1ULL << kTouchMiso);
+    in_cfg.mode = GPIO_MODE_INPUT;
+    ESP_ERROR_CHECK(gpio_config(&in_cfg));
+
+    gpio_set_level(kTouchCs, 1);
+    gpio_set_level(kTouchClk, 0);
+    gpio_set_level(kTouchMosi, 0);
+}
+
 uint16_t readTouchCmd(uint8_t cmd) {
-    uint8_t tx[3] = {cmd, 0, 0};
-    uint8_t rx[3] = {0, 0, 0};
-    spi_transaction_t t{};
-    t.length = 24;
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-    if (spi_device_polling_transmit(g_app.touch_spi, &t) != ESP_OK) return 0;
-    return static_cast<uint16_t>(((rx[1] << 8) | rx[2]) >> 3);
+    gpio_set_level(kTouchCs, 0);
+    uint16_t rx = 0;
+
+    for (int i = 7; i >= 0; --i) {
+        gpio_set_level(kTouchMosi, (cmd >> i) & 0x1U);
+        esp_rom_delay_us(1);
+        gpio_set_level(kTouchClk, 1);
+        esp_rom_delay_us(1);
+        gpio_set_level(kTouchClk, 0);
+        esp_rom_delay_us(1);
+    }
+
+    for (int i = 15; i >= 0; --i) {
+        gpio_set_level(kTouchClk, 1);
+        esp_rom_delay_us(1);
+        if (gpio_get_level(kTouchMiso)) {
+            rx |= static_cast<uint16_t>(1U << i);
+        }
+        gpio_set_level(kTouchClk, 0);
+        esp_rom_delay_us(1);
+    }
+
+    gpio_set_level(kTouchCs, 1);
+    return static_cast<uint16_t>(rx >> 3);
 }
 
 bool readTouchPx(uint16_t& out_x, uint16_t& out_y) {
@@ -502,8 +583,6 @@ bool readTouchPx(uint16_t& out_x, uint16_t& out_y) {
     out_y = static_cast<uint16_t>(std::clamp<int32_t>(py, 0, kScreenH - 1));
     return true;
 }
-
-// ================= Tasks FreeRTOS =================
 
 void inputTask(void* arg) {
     (void)arg;
@@ -580,8 +659,35 @@ void gameTask(void* arg) {
 
     for (;;) {
         if (xQueueReceive(g_app.action_queue, &act, pdMS_TO_TICKS(250)) == pdTRUE) {
-            bool ok = false;
             const TickType_t now = xTaskGetTickCount();
+
+            if (act == Action::Save) {
+                PetState snapshot{};
+                if (xSemaphoreTake(g_app.state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    snapshot = g_app.pet;
+                    xSemaphoreGive(g_app.state_mutex);
+                }
+
+                const esp_err_t err = g_app.sd.save(toPersisted(snapshot));
+                const bool ok = (err == ESP_OK);
+
+                if (xSemaphoreTake(g_app.state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    g_app.notice = ok ? NoticeKind::SavedOk : NoticeKind::SaveError;
+                    g_app.notice_until = now + pdMS_TO_TICKS(1400);
+                    g_app.ui_dirty = true;
+                    xSemaphoreGive(g_app.state_mutex);
+                }
+
+                ESP_LOGI(kTag, "save -> %s", esp_err_to_name(err));
+                if (ok) {
+                    beep(1560, 45);
+                } else {
+                    beep(320, 120);
+                }
+                continue;
+            }
+
+            bool ok = false;
             if (xSemaphoreTake(g_app.state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 ok = applyAction(g_app.pet, act);
                 if (ok) {
@@ -614,6 +720,7 @@ void uiTask(void* arg) {
     bool last_confirm = false;
     int last_pressed_btn = -1;
     bool last_sleeping_lbl = false;
+    NoticeKind last_notice = NoticeKind::None;
     auto last_pose = pet_gfx::SpritePose::Count;
     bool alt = false;
     TickType_t last_anim = xTaskGetTickCount();
@@ -621,6 +728,7 @@ void uiTask(void* arg) {
     for (;;) {
         PetState pet{};
         Action reaction = Action::None;
+        NoticeKind notice = NoticeKind::None;
         int pressed_btn = -1;
         bool confirm_reset = false;
         const TickType_t now = xTaskGetTickCount();
@@ -632,28 +740,29 @@ void uiTask(void* arg) {
             if (g_app.pressed_btn >= 0 && now >= g_app.pressed_until) {
                 g_app.pressed_btn = -1;
             }
+            if (g_app.notice != NoticeKind::None && now >= g_app.notice_until) {
+                g_app.notice = NoticeKind::None;
+            }
             pet = g_app.pet;
             reaction = g_app.active_reaction;
+            notice = g_app.notice;
             pressed_btn = g_app.pressed_btn;
             confirm_reset = g_app.confirm_reset;
             g_app.ui_dirty = false;
             xSemaphoreGive(g_app.state_mutex);
         }
 
-        // Alterna frame de animação a cada ~350 ms
         if ((now - last_anim) >= pdMS_TO_TICKS(350)) {
             last_anim = now;
             alt = !alt;
         }
 
-        // 1. Troca de tela (principal vs confirmação de reset)
         if (confirm_reset != last_confirm) {
             last_confirm = confirm_reset;
             lv_screen_load(confirm_reset ? g_app.ui.screen_reset : g_app.ui.screen_main);
         }
 
         if (!confirm_reset) {
-            // 2. Atualiza apenas as barras que mudaram
             if (!last_pet_valid || pet.hunger != last_pet.hunger) {
                 lv_bar_set_value(g_app.ui.bar_hunger, pet.hunger, LV_ANIM_OFF);
             }
@@ -670,7 +779,6 @@ void uiTask(void* arg) {
                 lv_bar_set_value(g_app.ui.bar_health, pet.health, LV_ANIM_OFF);
             }
 
-            // 3. Atualiza label SLP/WAKE somente quando muda
             if (!last_pet_valid || pet.sleeping != last_sleeping_lbl) {
                 last_sleeping_lbl = pet.sleeping;
                 lv_label_set_text(g_app.ui.btn_lbls[2], pet.sleeping ? "WAKE" : "SLP");
@@ -678,7 +786,6 @@ void uiTask(void* arg) {
                                           lv_color_hex(pet.sleeping ? 0x0C1024 : 0x181C26), 0);
             }
 
-            // 4. Atualiza destaque do botão pressionado
             if (pressed_btn != last_pressed_btn) {
                 for (size_t i = 0; i < g_app.buttons.size(); ++i) {
                     const bool is_p = (pressed_btn == static_cast<int>(i));
@@ -690,7 +797,6 @@ void uiTask(void* arg) {
                 last_pressed_btn = pressed_btn;
             }
 
-            // 5. Atualiza sprite pixel art apenas se a pose mudou
             const auto pose = selectPose(pet, reaction, alt);
             if (pose != last_pose) {
                 last_pose = pose;
@@ -702,15 +808,26 @@ void uiTask(void* arg) {
                 lv_obj_invalidate(g_app.ui.pet_img);
             }
 
-            // 6. Status textual (GAME OVER) + LED RGB
-            if (!last_pet_valid || pet.alive != last_pet.alive || pet.sleeping != last_pet.sleeping) {
-                lv_label_set_text(g_app.ui.status_lbl, pet.alive ? "" : "GAME OVER");
+            if (!last_pet_valid || pet.alive != last_pet.alive ||
+                pet.sleeping != last_pet.sleeping || notice != last_notice) {
+                last_notice = notice;
                 if (!pet.alive) {
+                    lv_label_set_text(g_app.ui.status_lbl, "GAME OVER");
+                    lv_obj_set_style_text_color(g_app.ui.status_lbl, lv_color_hex(0xFF5A5A), 0);
                     setLedRgb(true, false, false);
-                } else if (pet.sleeping) {
-                    setLedRgb(false, false, true);
+                } else if (notice == NoticeKind::SavedOk) {
+                    lv_label_set_text(g_app.ui.status_lbl, "SAVED");
+                    lv_obj_set_style_text_color(g_app.ui.status_lbl, lv_color_hex(0x56F08A), 0);
+                } else if (notice == NoticeKind::SaveError) {
+                    lv_label_set_text(g_app.ui.status_lbl, "SD ERR");
+                    lv_obj_set_style_text_color(g_app.ui.status_lbl, lv_color_hex(0xFF5A5A), 0);
                 } else {
-                    setLedRgb(false, true, false);
+                    lv_label_set_text(g_app.ui.status_lbl, "");
+                    if (pet.sleeping) {
+                        setLedRgb(false, false, true);
+                    } else {
+                        setLedRgb(false, true, false);
+                    }
                 }
             }
 
@@ -727,15 +844,18 @@ void uiTask(void* arg) {
 
 extern "C" void app_main(void) {
     g_app.pet = PetState{};
+    g_app.state_mutex = xSemaphoreCreateMutex();
+    g_app.spi2_mutex = xSemaphoreCreateMutex();
+    g_app.flush_done_sem = xSemaphoreCreateBinary();
+    xSemaphoreGive(g_app.flush_done_sem);
+    g_app.action_queue = xQueueCreate(8, sizeof(Action));
 
-    // LED RGB (ativo-baixo)
     gpio_config_t led_cfg{};
     led_cfg.pin_bit_mask = (1ULL << kLedR) | (1ULL << kLedG) | (1ULL << kLedB);
     led_cfg.mode = GPIO_MODE_OUTPUT;
     ESP_ERROR_CHECK(gpio_config(&led_cfg));
     setLedRgb(false, false, false);
 
-    // Backlight PWM (Canal 0) + Buzzer PWM (Canal 1)
     ledc_timer_config_t tcfg{};
     tcfg.speed_mode = LEDC_LOW_SPEED_MODE;
     tcfg.duty_resolution = LEDC_TIMER_8_BIT;
@@ -765,25 +885,21 @@ extern "C" void app_main(void) {
     a_ch.duty = 0;
     ESP_ERROR_CHECK(ledc_channel_config(&a_ch));
 
-    // Buffers DMA ping-pong para LVGL (320 x 24 px cada)
     constexpr size_t kBufLines = 24U;
     constexpr size_t kBufBytes = static_cast<size_t>(kScreenW) * kBufLines * sizeof(uint16_t);
     g_app.lv_buf1 = static_cast<uint16_t*>(heap_caps_malloc(kBufBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     g_app.lv_buf2 = static_cast<uint16_t*>(heap_caps_malloc(kBufBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     assert(g_app.lv_buf1 && g_app.lv_buf2);
 
-    // Buffer do sprite pixel art (96x96 RGB565)
     constexpr size_t kSpriteBytes = static_cast<size_t>(pet_gfx::kSpriteW) * pet_gfx::kSpriteH * sizeof(uint16_t);
     g_app.sprite_buf = static_cast<uint16_t*>(heap_caps_malloc(kSpriteBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     assert(g_app.sprite_buf);
 
-    // Inicializa LVGL
     lv_init();
     g_app.disp = lv_display_create(kScreenW, kScreenH);
     lv_display_set_flush_cb(g_app.disp, lvFlushCb);
     lv_display_set_buffers(g_app.disp, g_app.lv_buf1, g_app.lv_buf2, kBufBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
-    // Timer de tick LVGL (2 ms)
     const esp_timer_create_args_t tick_args = {
         .callback = lvTickCb,
         .arg = nullptr,
@@ -826,28 +942,28 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(g_app.panel, false, true));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(g_app.panel, true));
 
-    // SPI3 -> XPT2046
-    spi_bus_config_t t_bus{};
-    t_bus.mosi_io_num = kTouchMosi;
-    t_bus.miso_io_num = kTouchMiso;
-    t_bus.sclk_io_num = kTouchClk;
-    t_bus.quadwp_io_num = -1;
-    t_bus.quadhd_io_num = -1;
-    t_bus.max_transfer_sz = 32;
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &t_bus, SPI_DMA_DISABLED));
+    // SPI3 -> microSD (barramento dedicado: CLK=18, MISO=19, MOSI=23, CS=5)
+    sd_save::Config sd_cfg{};
+    sd_cfg.host_id = BOARD_SD_HOST;
+    sd_cfg.mosi_pin = BOARD_SD_MOSI;
+    sd_cfg.miso_pin = BOARD_SD_MISO;
+    sd_cfg.sclk_pin = BOARD_SD_SCLK;
+    sd_cfg.cs_pin = kSdCs;
+    sd_cfg.max_freq_khz = BOARD_SD_MAX_FREQ_KHZ;
+    sd_cfg.bus_mutex = nullptr;
 
-    spi_device_interface_config_t t_dev{};
-    t_dev.clock_speed_hz = 1 * 1000 * 1000;
-    t_dev.mode = 0;
-    t_dev.spics_io_num = kTouchCs;
-    t_dev.queue_size = 2;
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &t_dev, &g_app.touch_spi));
+    if (g_app.sd.mount(sd_cfg) == ESP_OK) {
+        sd_save::PersistedPetState loaded{};
+        if (g_app.sd.load(loaded) == ESP_OK) {
+            g_app.pet = fromPersisted(loaded);
+        }
+    }
 
-    g_app.state_mutex = xSemaphoreCreateMutex();
-    g_app.action_queue = xQueueCreate(8, sizeof(Action));
+    // Touch XPT2046 em bit-bang (sem disputar SPI3_HOST com o microSD)
+    initTouchBitBang();
 
     xTaskCreatePinnedToCore(uiTask, "ui", 8192, nullptr, 4, nullptr, 1);
-    xTaskCreatePinnedToCore(gameTask, "game", 4096, nullptr, 5, nullptr, 0);
+    xTaskCreatePinnedToCore(gameTask, "game", 6144, nullptr, 5, nullptr, 0);
     xTaskCreatePinnedToCore(inputTask, "input", 4096, nullptr, 6, &g_app.input_task, 1);
 
     gpio_config_t irq_cfg{};
@@ -858,5 +974,5 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(gpio_install_isr_service(0));
     ESP_ERROR_CHECK(gpio_isr_handler_add(kTouchIrq, touchIsr, g_app.input_task));
 
-    ESP_LOGI(kTag, "CYD Tamagotchi (LVGL + Pixel Art) 320x240 started");
+    ESP_LOGI(kTag, "CYD Tamagotchi (LVGL + Pixel Art + microSD) 320x240 started");
 }
