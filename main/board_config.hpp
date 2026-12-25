@@ -1,18 +1,17 @@
 /**
  * @file board_config.hpp
  * @author Filipe Mesel L. C. Cardoso
- * @brief This file contains the board configuration for the ESP32-2432S028R (CYD) device.
- * @version 0.1
- * @date 2026-12-20
- * 
- * @copyright Copyright (c) 2026
- * 
+ * @brief Board configuration for ESP32-2432S028R (CYD) with shared SPI2 microSD.
+ * @version 0.2
+ * @date 2026-12-24
  */
+
+#pragma once
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 
-#define BOARD_SCREEN_WIDTH      320U             /**< Width of the screen */
+#define BOARD_SCREEN_WIDTH      320U            /**< Width of the screen */
 #define BOARD_SCREEN_HEIGHT     240U            /**< Height of the screen */
 
 #define BOARD_LCD_MOSI          GPIO_NUM_13     /**< Master Out Slave In for LCD */
@@ -21,6 +20,14 @@
 #define BOARD_LCD_CS            GPIO_NUM_15     /**< Chip Select for LCD */
 #define BOARD_LCD_DC            GPIO_NUM_2      /**< Data/Command for LCD */
 #define BOARD_LCD_BL            GPIO_NUM_21     /**< Backlight for LCD */
+
+// PREMISSA DE REVISAO: conferir SD_CS na placa CYD (ex.: GPIO5; algumas revisoes nao populam/roteiam)
+#define BOARD_SD_HOST           SPI3_HOST
+#define BOARD_SD_MOSI           GPIO_NUM_23
+#define BOARD_SD_MISO           GPIO_NUM_19
+#define BOARD_SD_SCLK           GPIO_NUM_18
+#define BOARD_SD_CS             GPIO_NUM_5
+#define BOARD_SD_MAX_FREQ_KHZ   10000
 
 #define BOARD_TOUCH_CLK         GPIO_NUM_25     /**< Clock for Touch Controller */
 #define BOARD_TOUCH_MOSI        GPIO_NUM_32     /**< Master Out Slave In for Touch Controller */
